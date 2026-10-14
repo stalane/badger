@@ -15,6 +15,10 @@ async function launchBrowser(chromePath: string): Promise<Browser> {
   return puppeteer.launch({
     executablePath, headless: false, defaultViewport: null,
     userDataDir: chromePath,
+    // Long runs wedge X's renderer until evaluate() calls time out at the CDP
+    // layer (Runtime.callFunctionOn). Give them 5 min before failing, and see
+    // maybeRefresh() below for the DOM-bloat shedding that prevents it.
+    protocolTimeout: 300_000,
     ignoreDefaultArgs: ['--enable-automation'],
     args: ['--start-maximized','--no-first-run','--no-default-browser-check','--disable-blink-features=AutomationControlled'],
   })
@@ -324,6 +328,17 @@ async function handleRateLimit(page: Page, state: { rateLimited: boolean }, log:
   state.rateLimited = false
 }
 
+// Long X sessions accumulate DOM/listeners until the renderer stops answering
+// CDP evaluate() calls (Runtime.callFunctionOn timeout). Reload every 150
+// successful ops to shed the bloat before that happens.
+async function maybeRefresh(page: Page, count: number, log: LogFn): Promise<void> {
+  if (count === 0 || count % 150 !== 0) return
+  log('🔄 Refreshing page to shed DOM bloat…')
+  await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 })
+  await sleep(3000)
+  try { await page.waitForSelector('[data-testid="tweet"]', { timeout: 12000 }) } catch {}
+}
+
 // ── Delete posts ──────────────────────────────────────────────────────────────
 
 async function deletePosts(
@@ -379,7 +394,7 @@ async function deletePosts(
         count++
         entries.push({ index: count, text: postText, tweetId: postUrl.split('/status/')?.[1], deletedAt: new Date().toISOString() })
         log(`🗑️  [${count}] "${postText.substring(0, 80)}"`)
-        saveLog(logFile, entries); await sleep(1000)
+        saveLog(logFile, entries); await maybeRefresh(page, count, log); await sleep(1000)
       }
       await page.goto(tabUrls['media'], { waitUntil: 'domcontentloaded', timeout: 30000 })
       try { await page.waitForSelector('[data-testid="cellInnerDiv"]', { timeout: 8000 }) } catch {}
@@ -467,6 +482,7 @@ async function deletePosts(
     entries.push({ index: count, text: meta.text, ...(meta.tweetId ? { tweetId: meta.tweetId } : {}), ...(meta.repliedToUrl ? { repliedTo: meta.repliedToUrl } : {}), ...(meta.postedAt ? { postedAt: meta.postedAt } : {}), deletedAt: new Date().toISOString() })
     log(`🗑️  [${count}] "${meta.text.substring(0, 80)}"`)
     saveLog(logFile, entries)
+    await maybeRefresh(page, count, log)
   }
   log(`✅ ${tab}: done.`)
   return count
@@ -508,6 +524,7 @@ async function unlikePosts(
     entries.push({ index: count, text, unlikedAt: new Date().toISOString() })
     log(`💔 [${count}] "${text.substring(0, 80)}"`)
     saveLog(logFile, entries)
+    await maybeRefresh(page, count, log)
   }
   log('✅ likes: done.')
   return count
