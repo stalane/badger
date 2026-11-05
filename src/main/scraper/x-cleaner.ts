@@ -301,7 +301,8 @@ async function findOwnTweet(page: Page, handle: string): Promise<ElementHandle<E
       const author = link?.getAttribute('href')?.split('/')?.[1]?.toLowerCase()
       if (author === h) return true
       const ctx = el.querySelector('[data-testid="socialContext"]') as HTMLElement|null
-      return ctx?.innerText?.toLowerCase().includes('reposted') ?? false
+      if (ctx?.innerText?.toLowerCase().includes('reposted')) return true
+      return !!el.querySelector('[data-testid="unretweet"]')
     }, t, handle) as boolean
     if (match) return t
   }
@@ -347,7 +348,7 @@ async function deletePosts(
   deleteLimit: number, appendMode: boolean, filters: XFilters, log: LogFn,
 ): Promise<number> {
   const tabUrls: Record<string, string> = {
-    posts: profileUrl, replies: `${profileUrl}/with_replies`,
+    posts: profileUrl, reposts: `${profileUrl}/reposts`, replies: `${profileUrl}/with_replies`,
     media: `${profileUrl}/media`, highlights: `${profileUrl}/highlights`,
   }
   const entries = loadLog<DeletedEntry>(logFile, appendMode)
@@ -425,7 +426,8 @@ async function deletePosts(
 
     const isRepost = await page.evaluate(el => {
       const ctx = el.querySelector('[data-testid="socialContext"]') as HTMLElement|null
-      return ctx?.innerText?.toLowerCase().includes('reposted') ?? false
+      if (ctx?.innerText?.toLowerCase().includes('reposted')) return true
+      return !!el.querySelector('[data-testid="unretweet"]')
     }, tweet) as boolean
 
     if (isRepost) {
@@ -675,6 +677,7 @@ export async function runXCleaner(opts: XCleanerOptions, log: LogFn): Promise<Ru
     const out    = (name: string) => join(outputDir, name)
 
     if (operations.includes('posts'))      totalDeleted += await deletePosts(page, profileUrl, 'posts',      out('deleted-posts.json'),      state, handle, deleteLimit, appendMode, filters, log)
+    if (operations.includes('reposts'))    totalDeleted += await deletePosts(page, profileUrl, 'reposts',    out('deleted-reposts.json'),    state, handle, deleteLimit, appendMode, filters, log)
     if (operations.includes('replies'))    totalDeleted += await deletePosts(page, profileUrl, 'replies',    out('deleted-replies.json'),    state, handle, deleteLimit, appendMode, filters, log)
     if (operations.includes('unlike'))     totalUnliked += await unlikePosts(page, profileUrl,               out('unliked-posts.json'),      state, deleteLimit, appendMode, log)
     if (operations.includes('unfollow'))   totalUnfollowed += await unfollowAccounts(page, profileUrl,       out('unfollowed-accounts.json'), state, deleteLimit, appendMode, log)

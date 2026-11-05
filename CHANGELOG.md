@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2
+
+### Fixed
+
+- Reposts were never undone: X now serves them only at `/<user>/reposts`, not the default profile timeline. Reposts are a separate operation with a `deleted-reposts.json` log.
+
 ## 0.1.1
 
 ### Added

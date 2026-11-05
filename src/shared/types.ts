@@ -1,7 +1,7 @@
 // Shared types — imported by both main process and renderer.
 // Must contain NO Node.js imports.
 
-export type XOperation = 'posts' | 'replies' | 'unlike' | 'unfollow' | 'media' | 'highlights'
+export type XOperation = 'posts' | 'reposts' | 'replies' | 'unlike' | 'unfollow' | 'media' | 'highlights'
 
 export interface XFilters {
   dateFrom?: string

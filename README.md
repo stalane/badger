@@ -138,7 +138,8 @@ All logs are JSON, saved to the folder you choose (default: `Documents/badger-ou
 
 | File | Contents |
 |---|---|
-| `deleted-posts.json` | Deleted posts and undone reposts |
+| `deleted-posts.json` | Deleted posts |
+| `deleted-reposts.json` | Undone reposts |
 | `deleted-replies.json` | Deleted replies |
 | `unliked-posts.json` | Unliked posts |
 | `deleted-media.json` | Posts deleted via the media tab |

@@ -1,6 +1,6 @@
 {
   "name": "badger",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Clean up X/Twitter history locally with Badger.",
   "main": "./out/main/index.js",
   "author": {
@@ -117,5 +117,5 @@
     "react-dom": "^19.2.1",
     "typescript": "^5.9.3",
     "vite": "^7.2.6"
-  } 
+  }
 }

@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback, Component } from 'react'
 import type { ReactNode } from 'react'
 import {
-  Trash2, MessageSquare, Heart, Image, Star, Zap,
+  Trash2, MessageSquare, Heart, Image, Star, Zap, Repeat2,
   FolderOpen, Square, ChevronDown, ChevronUp,
   RefreshCw, ExternalLink, Minus, Maximize2, X,
   Terminal, Settings, RotateCcw, Play, AlertCircle,
@@ -170,7 +170,8 @@ function SummaryModal({ summary, onClose }: { summary: RunSummary; onClose: () =
 
 // ── Operations ────────────────────────────────────────────────────────────────
 const OPS: { id: XOperation; label: string; icon: ReactNode }[] = [
-  { id: 'posts',      label: 'Posts & reposts', icon: <Trash2 size={12} /> },
+  { id: 'posts',      label: 'Posts',            icon: <Trash2 size={12} /> },
+  { id: 'reposts',    label: 'Reposts',          icon: <Repeat2 size={12} /> },
   { id: 'replies',    label: 'Replies',          icon: <MessageSquare size={12} /> },
   { id: 'unlike',     label: 'Unlike all',       icon: <Heart size={12} /> },
   { id: 'unfollow',   label: 'Unfollow',         icon: <UserMinus size={12} /> },
@@ -364,7 +365,7 @@ function XCleanerTab({ isRunning, onRun, onStop, defaultChromePath, defaultOutpu
 
 // ── Results tab ───────────────────────────────────────────────────────────────
 const FILE_LABELS: Record<string, string> = {
-  'deleted-posts.json': 'Posts', 'deleted-replies.json': 'Replies',
+  'deleted-posts.json': 'Posts', 'deleted-reposts.json': 'Reposts', 'deleted-replies.json': 'Replies',
   'unliked-posts.json': 'Unlikes', 'unfollowed-accounts.json': 'Unfollows', 'deleted-media.json': 'Media',
   'deleted-highlights.json': 'Highlights',
 }
