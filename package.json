@@ -1,6 +1,6 @@
 {
   "name": "badger",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Clean up X/Twitter history locally with Badger.",
   "main": "./out/main/index.js",
   "author": {

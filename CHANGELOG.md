@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.3
+
+### Fixed
+
+- Bulk deletes no longer trip X's rate limit almost immediately. Actions are paced with a randomized 4–8s gap, and X's soft throttle ("Something went wrong. Try deleting your post again in a minute.") is now detected alongside HTTP 429s. Throttled runs back off exponentially (60s → 120s → 240s → 300s, with jitter) and reload before resuming instead of retrying the same post in a tight loop.
+- The scraper follows X's 2026 DOM redesign (`data-href`, `data-engagement-action`, and `aria-label` anchors) instead of the removed `data-testid` hooks, restoring login detection, username detection, post/reply/media deletion, unlike, and unfollow.
+
 ## 0.1.2
 
 ### Fixed

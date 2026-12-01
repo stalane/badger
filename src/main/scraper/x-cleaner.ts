@@ -7,6 +7,73 @@ import type { LogFn, XCleanerOptions, XOperation, XFilters, DeletedEntry, Unlike
 import type { RunSummary } from '../../shared/types'
 export type { RunSummary }
 
+// ── New X DOM hooks ───────────────────────────────────────────────────────────
+// X's 2026 redesign dropped the old data-testid hooks. Posts are now wrapped in
+// a div[role="link"] whose data-href carries the permalink, and every post
+// exposes an engagement bar via data-engagement-action. These constants are the
+// stable anchors the scraper relies on.
+
+const ENGAGEMENT_LIKE = '[data-engagement-action="like"]'
+
+const BAD_NAV = new Set([
+  '', 'home', 'explore', 'notifications', 'messages', 'i', 'settings', 'lists',
+  'bookmarks', 'communities', 'premium', 'jobs', 'connect', 'spaces', 'verify',
+  'creators', 'search', 'grok', 'chat', 'calls', 'history', 'compose', 'login',
+  'signup',
+])
+
+// ── Rate-limit guard ──────────────────────────────────────────────────────────
+// X throttles bulk deletes with a soft UI message ("Something went wrong. Try
+// deleting your post again in a minute.") that is not always a 429. Track that
+// alongside real 429s and back off exponentially with jitter instead of
+// hammering the endpoint. A small random gap between actions keeps us under the
+// per-minute cap in the first place.
+
+interface GuardState { limited: boolean; hits: number }
+
+function newGuard(): GuardState { return { limited: false, hits: 0 } }
+function noteLimited(guard: GuardState): void { guard.limited = true }
+function noteSuccess(guard: GuardState): void { guard.hits = Math.max(0, guard.hits - 1) }
+
+const RATE_LIMIT_PATTERNS = [
+  /try deleting your post again/i,
+  /something went wrong.{0,60}try again/i,
+  /rate limit/i,
+  /too many requests/i,
+  /try again (?:in|after) (?:a|few) (?:minute|moment|second)/i,
+  /over the daily limit/i,
+  /you(?:'re| are) over the limit/i,
+]
+
+async function readRateLimitNotice(page: Page): Promise<string | null> {
+  try {
+    const text = await page.evaluate(() => {
+      const nodes = Array.from(document.querySelectorAll('[role="alert"], [data-testid="toast"], [aria-live="polite"], [aria-live="assertive"]'))
+      return nodes.map(n => ((n as HTMLElement).innerText ?? '').trim()).filter(Boolean).join('\n')
+    })
+    if (!text) return null
+    const hit = RATE_LIMIT_PATTERNS.find(re => re.test(text))
+    if (!hit) return null
+    return text.split('\n').find(line => hit.test(line)) ?? text
+  } catch { return null }
+}
+
+async function waitForCooldown(page: Page, guard: GuardState, log: LogFn): Promise<void> {
+  guard.limited = false
+  guard.hits = Math.min(guard.hits + 1, 6)
+  const wait = Math.min(60_000 * 2 ** (guard.hits - 1), 300_000)
+  const total = wait + Math.floor(Math.random() * 15_000)
+  log(`⏳ Rate limited by X — pausing ${Math.round(total / 1000)}s (backoff level ${guard.hits})…`)
+  await sleep(total)
+  await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {})
+  await sleep(3000)
+  await page.waitForSelector(ENGAGEMENT_LIKE, { timeout: 15000 }).catch(() => {})
+}
+
+async function pace(): Promise<void> {
+  await sleep(4000 + Math.floor(Math.random() * 4000))
+}
+
 // ── Browser setup ─────────────────────────────────────────────────────────────
 
 async function launchBrowser(chromePath: string): Promise<Browser> {
@@ -24,7 +91,7 @@ async function launchBrowser(chromePath: string): Promise<Browser> {
   })
 }
 
-async function setupPage(browser: Browser, rateLimited: { value: boolean }): Promise<Page> {
+async function setupPage(browser: Browser, guard: GuardState): Promise<Page> {
   const [page] = await browser.pages()
   await page.evaluateOnNewDocument(() => {
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined })
@@ -41,8 +108,10 @@ async function setupPage(browser: Browser, rateLimited: { value: boolean }): Pro
     req.continue()
   })
   page.on('response', res => {
-    if (res.status() === 429 && /DeleteTweet|FavoriteTweet|UnfavoriteTweet/.test(res.url()))
-      rateLimited.value = true
+    if (res.status() !== 429) return
+    let host = ''
+    try { host = new URL(res.url()).hostname } catch { host = '' }
+    if (host === 'x.com' || host.endsWith('.x.com') || host === 'api.twitter.com') guard.limited = true
   })
   return page
 }
@@ -61,8 +130,8 @@ async function checkLoggedIn(page: Page): Promise<boolean> {
       const btns = Array.from(document.querySelectorAll('a,button'))
       if (btns.some(el => (el as HTMLElement).innerText?.trim() === 'Sign in')) return false
       // Logged in indicators
-      if (document.querySelector('[data-testid="AppTabBar_Profile_Link"]')) return true
-      if (document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]')) return true
+      if (document.querySelector('nav a[aria-label="Profile"]')) return true
+      if (document.querySelector('[aria-label="Account menu"]')) return true
       if (document.querySelector('[aria-label="Profile"]')) return true
       // On home with no login link = logged in
       if (url.includes('/home')) return true
@@ -150,12 +219,12 @@ async function detectUsername(page: Page, log: LogFn): Promise<string | null> {
   // Wait up to 8s for React to render the sidebar
   await sleep(3000)
 
-  // Strategy 1: known test IDs (try both capitalizations X has used)
-  const testIds = [
-    '[data-testid="AppTabBar_Profile_Link"]',
-    '[data-testid="AppTabBar_Profile_link"]',  // lowercase l variant
+  // Strategy 1: the sidebar Profile link carries aria-label="Profile"
+  const profileSelectors = [
+    'nav a[aria-label="Profile"]',
+    'a[aria-label="Profile"]',
   ]
-  for (const sel of testIds) {
+  for (const sel of profileSelectors) {
     try {
       await page.waitForSelector(sel, { timeout: 5000 })
       const handle = await page.evaluate(s => {
@@ -164,7 +233,7 @@ async function detectUsername(page: Page, log: LogFn): Promise<string | null> {
         // href is like "/username" — strip leading slash and query string
         return href.replace('/', '').split('?')[0].split('/')[0] || null
       }, sel)
-      if (handle && !['home','explore','notifications','messages','i','settings'].includes(handle)) {
+      if (handle && !BAD_NAV.has(handle)) {
         log(`  Username via ${sel}: @${handle}`)
         return handle
       }
@@ -172,24 +241,23 @@ async function detectUsername(page: Page, log: LogFn): Promise<string | null> {
   }
 
   // Strategy 2: any nav link whose href looks like a profile path
-  const fromNav = await page.evaluate(() => {
+  const fromNav = await page.evaluate((badArr) => {
     const nav = document.querySelector('nav') ?? document.querySelector('[role="navigation"]')
     if (!nav) return null
+    const bad = new Set(badArr)
     const links = Array.from(nav.querySelectorAll('a[href]')) as HTMLAnchorElement[]
-    const bad = new Set(['','home','explore','notifications','messages','i','settings','lists','bookmarks','communities','premium'])
     for (const a of links) {
       const parts = (a.getAttribute('href') ?? '').split('/').filter(Boolean)
       if (parts.length === 1 && !bad.has(parts[0]) && /^[A-Za-z0-9_]{1,50}$/.test(parts[0]))
         return parts[0]
     }
     return null
-  })
+  }, Array.from(BAD_NAV))
   if (fromNav) { log(`  Username via nav scan: @${fromNav}`); return fromNav }
 
-  // Strategy 3: click the Profile link and read the URL
+  // Strategy 3: read the Profile link's href directly
   try {
-    // Find profile link by aria-label
-    const profileLink = await page.$('[aria-label="Profile"]')
+    const profileLink = await page.$('a[aria-label="Profile"]')
     if (profileLink) {
       const href = await page.evaluate(el => (el as HTMLAnchorElement).getAttribute('href'), profileLink)
       const username = href?.replace('/', '').split('?')[0]
@@ -197,9 +265,9 @@ async function detectUsername(page: Page, log: LogFn): Promise<string | null> {
     }
   } catch {}
 
-  // Strategy 4: account switcher button — contains screen_name in DOM
+  // Strategy 4: account menu button — contains screen_name in DOM
   const fromSwitcher = await page.evaluate(() => {
-    const btn = document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]')
+    const btn = document.querySelector('[aria-label="Account menu"]')
     if (!btn) return null
     // The switcher often has the @handle as text inside
     const text = (btn as HTMLElement).innerText ?? ''
@@ -227,43 +295,83 @@ async function detectUsername(page: Page, log: LogFn): Promise<string | null> {
 
 interface TweetMeta {
   text: string; tweetId: string|null; postedAt: string|null
-  likes: number; replyCount: number; isPinned: boolean
+  likes: number; replyCount: number; isPinned: boolean; isRepost: boolean
   repliedToHandle: string|null; repliedToUrl: string|null
 }
 
-async function extractMeta(page: Page, el: ElementHandle<Element>, handle: string): Promise<TweetMeta> {
-  return page.evaluate((node, h) => {
-    const text     = (node.querySelector('[data-testid="tweetText"]') as HTMLElement|null)?.innerText?.trim() ?? ''
-    const postedAt = node.querySelector('time')?.getAttribute('datetime') ?? null
-    const isPinned = !!(node.querySelector('[data-testid="socialContext"]') as HTMLElement|null)?.innerText?.includes('Pinned')
-    const parseStat = (el: Element|null): number => {
-      const lbl = el?.getAttribute('aria-label') ?? ''
-      const m = lbl.match(/([\d,]+(\.\d+)?)\s*K?M?/)
+async function extractMeta(page: Page, el: ElementHandle<Element>): Promise<TweetMeta> {
+  return page.evaluate((node) => {
+    const art = node as HTMLElement
+    const row = art.closest('div[role="link"][data-href*="/status/"]')
+    const href = row?.getAttribute('data-href') ?? ''
+    const hm = href.match(/^\/([^/]+)\/status\/(\d+)/)
+    const author = hm ? hm[1].toLowerCase() : null
+    const tweetId = hm ? hm[2] : null
+
+    // X dropped <time datetime>; the snowflake id encodes creation time.
+    let postedAt: string | null = null
+    if (tweetId) {
+      try {
+        const ms = Number(BigInt(tweetId) >> BigInt(22)) + 1288834974657
+        postedAt = new Date(ms).toISOString()
+      } catch {}
+    }
+
+    // Post text: the article's own pre-wrapped text, excluding quoted children.
+    const ownText = (Array.from(art.querySelectorAll('.whitespace-pre-wrap')) as HTMLElement[])
+      .find(t => t.closest('article') === art)
+    const text = (ownText?.innerText ?? '').trim()
+
+    // Context header carries "Pinned" / "You reposted".
+    const header = (Array.from(art.children) as HTMLElement[])
+      .find(c => /(^|\s)text-subtext2(\s|$)/.test(c.className || ''))
+    const ctx = header?.innerText?.trim() ?? ''
+    const isPinned = /(^|\n)Pinned(\n|$)/.test(ctx)
+
+    const parse = (label: string | null): number => {
+      const m = (label ?? '').match(/([\d,]+(?:\.\d+)?)\s*([KM]?)/)
       if (!m) return 0
       const n = parseFloat(m[1].replace(/,/g, ''))
-      if (lbl.includes('K')) return n * 1000
-      if (lbl.includes('M')) return n * 1_000_000
+      if (m[2] === 'K') return Math.round(n * 1_000)
+      if (m[2] === 'M') return Math.round(n * 1_000_000)
       return n
     }
-    const likes      = parseStat(node.querySelector('[data-testid="like"],[data-testid="unlike"]'))
-    const replyCount = parseStat(node.querySelector('[data-testid="reply"]'))
-    const links      = Array.from(node.querySelectorAll('a[href*="/status/"]')) as HTMLAnchorElement[]
-    const ownLink    = links.find(l => l.getAttribute('href')?.split('/')?.[1]?.toLowerCase() === h)
-    const tweetId    = ownLink?.getAttribute('href')?.split('/status/')?.[1] ?? null
-    let repliedToHandle: string|null = null, repliedToUrl: string|null = null
-    let parent = node.parentElement
-    for (let i = 0; i < 12; i++) {
-      if (!parent) break
-      for (const t of parent.querySelectorAll('article[data-testid="tweet"]')) {
-        const l = t.querySelector('a[href*="/status/"]') as HTMLAnchorElement|null
-        const lh = l?.getAttribute('href')?.split('/')?.[1]?.toLowerCase()
-        if (lh && lh !== h) { repliedToHandle = lh; repliedToUrl = 'https://x.com' + l!.getAttribute('href'); break }
-      }
-      if (repliedToHandle) break
-      parent = parent.parentElement
+    const likeEl  = art.querySelector('[data-engagement-action="like"] button, [data-engagement-action="like"] a')
+    const replyEl = art.querySelector('[data-engagement-action="reply"] button, [data-engagement-action="reply"] a')
+    const rtEl    = art.querySelector('[data-engagement-action="retweet"] button')
+    const likes       = parse(likeEl?.getAttribute('aria-label'))
+    const replyCount  = parse(replyEl?.getAttribute('aria-label'))
+    const rtLabel     = rtEl?.getAttribute('aria-label') ?? ''
+    const isRepost    = rtEl?.getAttribute('aria-pressed') === 'true' || /Reposted\s*$/i.test(rtLabel)
+
+    // Reply target: "Replying to @handle".
+    let repliedToHandle: string | null = null
+    const replyCtx = (Array.from(art.querySelectorAll('div')) as HTMLElement[])
+      .find(d => d.closest('article') === art && /^Replying to\b/.test((d.textContent ?? '').trim()))
+    const target = replyCtx?.querySelector('a[href]')
+    if (target) {
+      const h = target.getAttribute('href')?.split('/').filter(Boolean)[0]
+      if (h) repliedToHandle = h
     }
-    return { text, tweetId, postedAt, likes, replyCount, isPinned, repliedToHandle, repliedToUrl }
-  }, el, handle) as Promise<TweetMeta>
+
+    // Parent post of a reply: walk up to the thread container and find a
+    // status link from a different author (best effort).
+    let repliedToUrl: string | null = null
+    if (!isRepost) {
+      let parent = art.parentElement
+      for (let i = 0; i < 8 && parent; i++) {
+        const link = (Array.from(parent.querySelectorAll('article a[href*="/status/"]')) as HTMLAnchorElement[])
+          .find(l => {
+            const lh = l.getAttribute('href')?.split('/')[1]?.toLowerCase()
+            return !!lh && lh !== author
+          })
+        if (link) { repliedToUrl = 'https://x.com' + link.getAttribute('href'); break }
+        parent = parent.parentElement
+      }
+    }
+
+    return { text, tweetId, postedAt, likes, replyCount, isPinned, isRepost, repliedToHandle, repliedToUrl }
+  }, el) as Promise<TweetMeta>
 }
 
 function passesFilters(meta: TweetMeta, filters: XFilters, tab: XOperation): boolean {
@@ -278,9 +386,11 @@ function passesFilters(meta: TweetMeta, filters: XFilters, tab: XOperation): boo
     if (!filters.keywords.every(kw => lower.includes(kw.toLowerCase()))) return false
   }
   if (tab === 'replies') {
-    if (filters.replyToPostUrl && meta.repliedToUrl) {
+    // Fail closed: if we were asked to target one post but cannot confirm the
+    // parent, skip rather than risk deleting the wrong reply.
+    if (filters.replyToPostUrl) {
       const n = (u: string) => u.replace(/\/$/, '').toLowerCase()
-      if (!n(meta.repliedToUrl).includes(n(filters.replyToPostUrl))) return false
+      if (!meta.repliedToUrl || !n(meta.repliedToUrl).includes(n(filters.replyToPostUrl))) return false
     }
     if (filters.replyToUser) {
       if (meta.repliedToHandle?.toLowerCase() !== filters.replyToUser.replace('@','').toLowerCase()) return false
@@ -293,40 +403,75 @@ function passesFilters(meta: TweetMeta, filters: XFilters, tab: XOperation): boo
 
 // ── Tweet finder ──────────────────────────────────────────────────────────────
 
-async function findOwnTweet(page: Page, handle: string): Promise<ElementHandle<Element>|null> {
-  const tweets = await page.$$('[data-testid="tweet"]')
-  for (const t of tweets) {
-    const match = await page.evaluate((el, h) => {
-      const link   = el.querySelector('a[href*="/status/"]') as HTMLAnchorElement|null
-      const author = link?.getAttribute('href')?.split('/')?.[1]?.toLowerCase()
-      if (author === h) return true
-      const ctx = el.querySelector('[data-testid="socialContext"]') as HTMLElement|null
-      if (ctx?.innerText?.toLowerCase().includes('reposted')) return true
-      return !!el.querySelector('[data-testid="unretweet"]')
-    }, t, handle) as boolean
-    if (match) return t
+interface PostInfo { tweetId: string|null; author: string|null; isRepost: boolean }
+interface OwnPost  { article: ElementHandle<Element>; info: PostInfo }
+
+async function findOwnPost(page: Page, handle: string): Promise<OwnPost | null> {
+  const bars = await page.$$(ENGAGEMENT_LIKE)
+  for (const bar of bars) {
+    const info = await bar.evaluate((el, h) => {
+      const row = (el as Element).closest('div[role="link"][data-href*="/status/"]')
+      if (!row) return null
+      const m = (row.getAttribute('data-href') ?? '').match(/^\/([^/]+)\/status\/(\d+)/)
+      if (!m) return null
+      const author = m[1].toLowerCase()
+      const rt = row.querySelector('[data-engagement-action="retweet"] button') as HTMLElement | null
+      const isRepost = rt?.getAttribute('aria-pressed') === 'true' || /Reposted\s*$/i.test(rt?.getAttribute('aria-label') ?? '')
+      if (author === h || isRepost) return { tweetId: m[2], author, isRepost }
+      return null
+    }, handle) as PostInfo | null
+    if (info) {
+      const artHandle = await bar.evaluateHandle(el => (el as Element).closest('article'))
+      const art = artHandle.asElement()
+      if (art) return { article: art, info }
+      await artHandle.dispose()
+    }
   }
   return null
 }
 
-async function confirmDelete(page: Page): Promise<void> {
-  try {
-    await page.waitForSelector('[data-testid="confirmationSheetConfirm"]', { timeout: 3000 })
-    await page.click('[data-testid="confirmationSheetConfirm"]')
-  } catch {
-    await page.evaluate(() => {
-      (Array.from(document.querySelectorAll('[role="button"]'))
-        .find(b => (b as HTMLElement).innerText?.trim().toLowerCase() === 'delete') as HTMLElement|undefined)?.click()
+async function clickMenuItem(page: Page, kind: 'delete' | 'undoRepost'): Promise<boolean> {
+  try { await page.waitForSelector('[role="menuitem"]', { timeout: 3000 }) } catch { return false }
+  return page.evaluate((k) => {
+    const items = Array.from(document.querySelectorAll('[role="menuitem"]')) as HTMLElement[]
+    const item = items.find(i => {
+      const t = (i.innerText ?? '').trim().toLowerCase()
+      return k === 'delete' ? t === 'delete' : t.includes('undo repost')
     })
-  }
+    if (!item) return false
+    item.click()
+    return true
+  }, kind)
 }
 
-async function handleRateLimit(page: Page, state: { rateLimited: boolean }, log: LogFn): Promise<void> {
-  log('⏳ Rate limited (429). Waiting 60s…')
-  await sleep(60_000)
-  await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 })
-  await sleep(3000)
-  state.rateLimited = false
+async function confirmDelete(page: Page): Promise<void> {
+  try {
+    await page.waitForSelector('[role="dialog"]', { timeout: 3000 })
+    await page.evaluate(() => {
+      const dlg = document.querySelector('[role="dialog"]')
+      if (!dlg) return
+      const btn = (Array.from(dlg.querySelectorAll('button')) as HTMLElement[])
+        .find(b => (b.innerText ?? '').trim().toLowerCase() === 'delete')
+      btn?.click()
+    })
+  } catch {}
+}
+
+interface DeleteOutcome { status: 'gone' | 'limited' | 'unknown'; notice: string | null }
+
+async function waitForDeleteOutcome(page: Page, meta: TweetMeta): Promise<DeleteOutcome> {
+  const deadline = Date.now() + 8000
+  while (Date.now() < deadline) {
+    const gone = await page.evaluate((id, txt) => {
+      if (id) return !document.querySelector(`div[role="link"][data-href$="/status/${id}"]`)
+      return !Array.from(document.querySelectorAll('.whitespace-pre-wrap')).some(el => (el as HTMLElement).innerText?.trim() === txt)
+    }, meta.tweetId, meta.text).catch(() => false)
+    if (gone) return { status: 'gone', notice: null }
+    const notice = await readRateLimitNotice(page)
+    if (notice) return { status: 'limited', notice }
+    await sleep(400)
+  }
+  return { status: 'unknown', notice: null }
 }
 
 // Long X sessions accumulate DOM/listeners until the renderer stops answering
@@ -337,14 +482,14 @@ async function maybeRefresh(page: Page, count: number, log: LogFn): Promise<void
   log('🔄 Refreshing page to shed DOM bloat…')
   await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 })
   await sleep(3000)
-  try { await page.waitForSelector('[data-testid="tweet"]', { timeout: 12000 }) } catch {}
+  try { await page.waitForSelector(ENGAGEMENT_LIKE, { timeout: 12000 }) } catch {}
 }
 
 // ── Delete posts ──────────────────────────────────────────────────────────────
 
 async function deletePosts(
   page: Page, profileUrl: string, tab: XOperation,
-  logFile: string, state: { rateLimited: boolean }, handle: string,
+  logFile: string, guard: GuardState, handle: string,
   deleteLimit: number, appendMode: boolean, filters: XFilters, log: LogFn,
 ): Promise<number> {
   const tabUrls: Record<string, string> = {
@@ -352,69 +497,35 @@ async function deletePosts(
     media: `${profileUrl}/media`, highlights: `${profileUrl}/highlights`,
   }
   const entries = loadLog<DeletedEntry>(logFile, appendMode)
-  let count = entries.length, emptyScrolls = 0, skippedStreak = 0
+  let count = entries.length, emptyScrolls = 0, skippedStreak = 0, failStreak = 0
   let lastId: string|null = null, sameIdStreak = 0
 
   log(`\nNavigating to ${tab} tab…`)
   await page.goto(tabUrls[tab], { waitUntil: 'domcontentloaded', timeout: 30000 })
-  try { await page.waitForSelector('[data-testid="tweet"]', { timeout: 12000 }) }
+  try { await page.waitForSelector(ENGAGEMENT_LIKE, { timeout: 12000 }) }
   catch { log(`No ${tab} found — skipping.`); return count - entries.length }
+
+  // X removed the Highlights tab; /highlights now serves the posts timeline.
+  // Refuse rather than delete regular posts under a highlights log.
+  if (tab === 'highlights') {
+    const onHighlights = await page.evaluate(() => {
+      const active = document.querySelector('a[data-status="active"][aria-current="page"]')
+      return (active?.getAttribute('href') ?? '').endsWith('/highlights')
+    })
+    if (!onHighlights) { log('Highlights are no longer offered by X — skipping.'); return 0 }
+  }
   log(`Starting ${tab} deletion…\n`)
 
-  if (tab === 'media') {
-    while (count < deleteLimit) {
-      if (state.rateLimited) { await handleRateLimit(page, state, log); continue }
-      const item = await page.$('[data-testid="cellInnerDiv"] a[href*="/status/"]')
-      if (!item) {
-        await page.evaluate(() => window.scrollBy(0, 500)); emptyScrolls++
-        if (emptyScrolls > 9) { log('No more media.'); break }
-        await sleep(3000); continue
-      }
-      emptyScrolls = 0
-      const postUrl = await page.evaluate(el => 'https://x.com' + (el as HTMLAnchorElement).getAttribute('href'), item) as string
-      await page.goto(postUrl, { waitUntil: 'domcontentloaded', timeout: 30000 })
-      try { await page.waitForSelector('[data-testid="tweet"]', { timeout: 8000 }) }
-      catch { await page.goto(tabUrls['media'], { waitUntil: 'domcontentloaded', timeout: 30000 }); await sleep(2000); continue }
-      const tweet = await page.$('[data-testid="tweet"]')
-      if (!tweet) { await page.goto(tabUrls['media'], { waitUntil: 'domcontentloaded', timeout: 30000 }); await sleep(2000); continue }
-      const postText = await page.evaluate(el => (el.querySelector('[data-testid="tweetText"]') as HTMLElement|null)?.innerText?.trim() ?? '(no text)', tweet) as string
-      let deleted = false
-      for (let retry = 0; retry < 3; retry++) {
-        try {
-          const fresh = await page.$('[data-testid="tweet"]'); if (!fresh) break
-          const caret = await fresh.$('[data-testid="caret"]'); if (!caret) break
-          await caret.click()
-          await page.waitForSelector('[role="menuitem"]', { timeout: 3000 })
-          const hasDel = await page.evaluate(() => Array.from(document.querySelectorAll('[role="menuitem"]')).some(i => (i as HTMLElement).innerText?.trim().toLowerCase() === 'delete')) as boolean
-          if (!hasDel) { await page.keyboard.press('Escape'); break }
-          await page.evaluate(() => { (Array.from(document.querySelectorAll('[role="menuitem"]')).find(i => (i as HTMLElement).innerText?.trim().toLowerCase() === 'delete') as HTMLElement|undefined)?.click() })
-          await confirmDelete(page); deleted = true; break
-        } catch { await page.keyboard.press('Escape'); await sleep(1000) }
-      }
-      if (deleted) {
-        count++
-        entries.push({ index: count, text: postText, tweetId: postUrl.split('/status/')?.[1], deletedAt: new Date().toISOString() })
-        log(`🗑️  [${count}] "${postText.substring(0, 80)}"`)
-        saveLog(logFile, entries); await maybeRefresh(page, count, log); await sleep(1000)
-      }
-      await page.goto(tabUrls['media'], { waitUntil: 'domcontentloaded', timeout: 30000 })
-      try { await page.waitForSelector('[data-testid="cellInnerDiv"]', { timeout: 8000 }) } catch {}
-      await sleep(1000)
-    }
-    log('✅ media: done.')
-    return count
-  }
-
   while (count < deleteLimit) {
-    if (state.rateLimited) { await handleRateLimit(page, state, log); continue }
-    const tweet = await findOwnTweet(page, handle)
-    if (!tweet) {
+    if (guard.limited) { await waitForCooldown(page, guard, log); continue }
+    const post = await findOwnPost(page, handle)
+    if (!post) {
       await page.evaluate(() => window.scrollBy(0, 500)); emptyScrolls++
       if (emptyScrolls > 9) { log(`No more ${tab}.`); break }
       await sleep(3000); continue
     }
     emptyScrolls = 0
-    const meta = await extractMeta(page, tweet, handle)
+    const meta = await extractMeta(page, post.article)
     const hasFilters = Object.values(filters).some(v => v !== undefined && (Array.isArray(v) ? v.length > 0 : true))
     if (hasFilters && !passesFilters(meta, filters, tab)) {
       log(`  ⏭  Skipped: "${meta.text.substring(0, 60)}"`)
@@ -424,38 +535,31 @@ async function deletePosts(
     }
     skippedStreak = 0
 
-    const isRepost = await page.evaluate(el => {
-      const ctx = el.querySelector('[data-testid="socialContext"]') as HTMLElement|null
-      if (ctx?.innerText?.toLowerCase().includes('reposted')) return true
-      return !!el.querySelector('[data-testid="unretweet"]')
-    }, tweet) as boolean
-
-    if (isRepost) {
+    if (post.info.isRepost) {
       let undone = false
       for (let retry = 0; retry < 3; retry++) {
         try {
-          const fresh = await findOwnTweet(page, handle); if (!fresh) break
-          const btn = await fresh.$('[data-testid="unretweet"]'); if (!btn) break
-          await btn.click()
-          await page.waitForSelector('[role="menuitem"]', { timeout: 3000 })
-          await page.evaluate(() => { (Array.from(document.querySelectorAll('[role="menuitem"]')) as HTMLElement[]).find(i => i.innerText?.toLowerCase().includes('undo repost'))?.click() })
+          const fresh = await findOwnPost(page, handle); if (!fresh) break
+          const rt = await fresh.article.$('[data-engagement-action="retweet"] button'); if (!rt) break
+          await rt.click()
+          if (!(await clickMenuItem(page, 'undoRepost'))) { await page.keyboard.press('Escape'); break }
           await sleep(500); undone = true; break
         } catch { await page.keyboard.press('Escape'); await sleep(1000) }
       }
       if (!undone) { await page.evaluate(() => window.scrollBy(0, 300)); await sleep(800); continue }
     } else {
-      let menuOpened = false
+      let opened = false
       for (let retry = 0; retry < 3; retry++) {
         try {
-          const fresh = await findOwnTweet(page, handle); if (!fresh) break
-          const caret = await fresh.$('[data-testid="caret"]'); if (!caret) break
-          await caret.click()
-          await page.waitForSelector('[role="menuitem"]', { timeout: 3000 })
-          menuOpened = true; break
+          const fresh = await findOwnPost(page, handle); if (!fresh) break
+          const more = await fresh.article.$('button[aria-label="More"]'); if (!more) break
+          await more.click()
+          try { await page.waitForSelector('[role="menuitem"]', { timeout: 3000 }) } catch { break }
+          opened = true; break
         } catch { await page.keyboard.press('Escape'); await sleep(1000) }
       }
-      if (!menuOpened) { await page.evaluate(() => window.scrollBy(0, 300)); await sleep(800); continue }
-      const hasDel = await page.evaluate(() => Array.from(document.querySelectorAll('[role="menuitem"]')).some(i => (i as HTMLElement).innerText?.trim().toLowerCase() === 'delete')) as boolean
+      if (!opened) { await page.evaluate(() => window.scrollBy(0, 300)); await sleep(800); continue }
+      const hasDel = await page.evaluate(() => Array.from(document.querySelectorAll('[role="menuitem"]')).some(i => (i as HTMLElement).innerText?.trim().toLowerCase() === 'delete'))
       if (!hasDel) {
         await page.keyboard.press('Escape'); await sleep(300)
         await page.evaluate(() => window.scrollBy(0, 300)); await sleep(800)
@@ -463,16 +567,27 @@ async function deletePosts(
         continue
       }
       emptyScrolls = 0
-      await page.evaluate(() => { (Array.from(document.querySelectorAll('[role="menuitem"]')).find(i => (i as HTMLElement).innerText?.trim().toLowerCase() === 'delete') as HTMLElement|undefined)?.click() })
+      await clickMenuItem(page, 'delete')
       await confirmDelete(page)
     }
 
-    let gone = false
-    try {
-      await page.waitForFunction((txt: string) => !Array.from(document.querySelectorAll('[data-testid="tweetText"]')).some(el => (el as HTMLElement).innerText?.trim() === txt), { timeout: 5000 }, meta.text)
-      gone = true
-    } catch { log(`⚠️  Did not disappear — retrying…`); await sleep(1000) }
-    if (!gone) continue
+    const outcome = await waitForDeleteOutcome(page, meta)
+    if (outcome.status === 'limited') {
+      log(`⏳ X throttled the delete: "${outcome.notice}"`)
+      noteLimited(guard); failStreak = 0
+      await page.keyboard.press('Escape').catch(() => {})
+      continue
+    }
+    if (outcome.status !== 'gone') {
+      failStreak++
+      log('⚠️  Post did not disappear — backing off…')
+      await page.keyboard.press('Escape').catch(() => {})
+      if (failStreak >= 2) { noteLimited(guard); failStreak = 0 }
+      else await sleep(2000 + Math.floor(Math.random() * 2000))
+      continue
+    }
+    failStreak = 0
+    noteSuccess(guard)
 
     if (meta.tweetId && meta.tweetId === lastId) {
       sameIdStreak++
@@ -485,6 +600,7 @@ async function deletePosts(
     log(`🗑️  [${count}] "${meta.text.substring(0, 80)}"`)
     saveLog(logFile, entries)
     await maybeRefresh(page, count, log)
+    await pace()
   }
   log(`✅ ${tab}: done.`)
   return count
@@ -492,41 +608,72 @@ async function deletePosts(
 
 // ── Unlike posts ──────────────────────────────────────────────────────────────
 
+interface LikedPost { article: ElementHandle<Element>; likeBtn: ElementHandle<Element> }
+
+async function findLikedPost(page: Page): Promise<LikedPost | null> {
+  const bars = await page.$$(ENGAGEMENT_LIKE)
+  for (const bar of bars) {
+    const btn = await bar.$('button[aria-pressed="true"]')
+    if (!btn) continue
+    const artHandle = await bar.evaluateHandle(el => (el as Element).closest('article'))
+    const art = artHandle.asElement()
+    if (art) return { article: art, likeBtn: btn }
+    await artHandle.dispose()
+  }
+  return null
+}
+
 async function unlikePosts(
   page: Page, profileUrl: string, logFile: string,
-  state: { rateLimited: boolean }, deleteLimit: number, appendMode: boolean, log: LogFn,
+  guard: GuardState, deleteLimit: number, appendMode: boolean, log: LogFn,
 ): Promise<number> {
   const entries = loadLog<UnlikedEntry>(logFile, appendMode)
-  let count = entries.length, emptyScrolls = 0
+  let count = entries.length, emptyScrolls = 0, failStreak = 0
   log('\nNavigating to likes tab…')
   await page.goto(`${profileUrl}/likes`, { waitUntil: 'domcontentloaded', timeout: 30000 })
-  try { await page.waitForSelector('[data-testid="tweet"]', { timeout: 12000 }) }
+  try { await page.waitForSelector(ENGAGEMENT_LIKE, { timeout: 12000 }) }
   catch { log('No likes — skipping.'); return 0 }
   log('Starting unlike…\n')
   while (count < deleteLimit) {
-    if (state.rateLimited) { await handleRateLimit(page, state, log); continue }
-    const tweets = await page.$$('[data-testid="tweet"]')
-    let tweet: ElementHandle<Element>|null = null, unlikeBtn: ElementHandle<Element>|null = null
-    for (const t of tweets) {
-      const btn = await t.$('[data-testid="unlike"]')
-      if (btn) { tweet = t; unlikeBtn = btn; break }
-    }
-    if (!tweet || !unlikeBtn) {
+    if (guard.limited) { await waitForCooldown(page, guard, log); continue }
+    const target = await findLikedPost(page)
+    if (!target) {
       await page.evaluate(() => window.scrollBy(0, 500)); emptyScrolls++
       if (emptyScrolls > 9) { log('No more likes.'); break }
       await sleep(3000); continue
     }
     emptyScrolls = 0
-    const text = await page.evaluate(el => (el.querySelector('[data-testid="tweetText"]') as HTMLElement|null)?.innerText?.trim() ?? '(no text)', tweet) as string
-    await unlikeBtn.click()
+    const text = await target.article.evaluate(n => {
+      const own = (Array.from((n as HTMLElement).querySelectorAll('.whitespace-pre-wrap')) as HTMLElement[])
+        .find(t => t.closest('article') === n)
+      return (own?.innerText ?? '(no text)').trim()
+    }) as string
+    await target.likeBtn.click()
     let unliked = false
-    for (let i = 0; i < 5; i++) { await sleep(800); if (!(await tweet.$('[data-testid="unlike"]'))) { unliked = true; break } }
-    if (!unliked) { log(`⚠️  Unlike failed — retrying…`); continue }
+    for (let i = 0; i < 5; i++) {
+      await sleep(800)
+      const still = await target.article.$('[data-engagement-action="like"] button[aria-pressed="true"]')
+      if (!still) { unliked = true; break }
+    }
+    if (!unliked) {
+      const notice = await readRateLimitNotice(page)
+      if (notice) { log(`⏳ X throttled the unlike: "${notice}"`); noteLimited(guard); failStreak = 0 }
+      else {
+        failStreak++
+        log('⚠️  Unlike failed — backing off…')
+        if (failStreak >= 2) { noteLimited(guard); failStreak = 0 }
+        else await sleep(2000 + Math.floor(Math.random() * 2000))
+      }
+      continue
+    }
+    failStreak = 0
+    noteSuccess(guard)
     count++
     entries.push({ index: count, text, unlikedAt: new Date().toISOString() })
     log(`💔 [${count}] "${text.substring(0, 80)}"`)
     saveLog(logFile, entries)
     await maybeRefresh(page, count, log)
+    await pace()
   }
   log('✅ likes: done.')
   return count
@@ -534,43 +681,43 @@ async function unlikePosts(
 
 // ── Unfollow accounts ────────────────────────────────────────────────────────
 
+interface FollowingRow { handle: string; displayName: string; profileUrl: string|null; btn: ElementHandle<Element> }
+
+async function findFollowingRow(page: Page): Promise<FollowingRow | null> {
+  const btn = await page.$('button[aria-label^="Unfollow @"]')
+  if (!btn) return null
+  const info = await btn.evaluate(el => {
+    const label = el.getAttribute('aria-label') ?? ''
+    const m = label.match(/^Unfollow @([A-Za-z0-9_]+)/)
+    const row = (el as Element).closest('[data-href]') as HTMLElement | null
+    const href = row?.getAttribute('data-href') ?? ''
+    const dn = row?.querySelector('div[dir="auto"]') as HTMLElement | null
+    return { handle: m ? m[1] : '', profileUrl: href ? `https://x.com${href}` : null, displayName: dn?.innerText?.trim() ?? '' }
+  }) as { handle: string; profileUrl: string|null; displayName: string }
+  if (!info.handle) return null
+  return { ...info, btn }
+}
+
 async function unfollowAccounts(
   page: Page, profileUrl: string, logFile: string,
-  state: { rateLimited: boolean }, deleteLimit: number, appendMode: boolean, log: LogFn,
+  guard: GuardState, deleteLimit: number, appendMode: boolean, log: LogFn,
 ): Promise<number> {
   const entries = loadLog<UnfollowedEntry>(logFile, appendMode)
   let count = entries.length
-  let emptyScrolls = 0
+  let emptyScrolls = 0, failStreak = 0
 
   log('\nNavigating to following tab…')
   await page.goto(`${profileUrl}/following`, { waitUntil: 'domcontentloaded', timeout: 30000 })
-  try { await page.waitForSelector('button,[role="button"]', { timeout: 12000 }) }
+  try { await page.waitForSelector('button[aria-label^="Unfollow @"]', { timeout: 12000 }) }
   catch { log('No following list — skipping.'); return 0 }
 
   log('Starting unfollow…\n')
 
   while (count < deleteLimit) {
-    if (state.rateLimited) { await handleRateLimit(page, state, log); continue }
+    if (guard.limited) { await waitForCooldown(page, guard, log); continue }
 
-    const clicked = await page.evaluate(() => {
-      const candidates = Array.from(document.querySelectorAll('button,[role="button"]')) as HTMLElement[]
-      const target = candidates.find(btn => {
-        const text = (btn.innerText ?? '').trim().replace(/\s+/g, ' ')
-        const aria = (btn.getAttribute('aria-label') ?? '').trim().replace(/\s+/g, ' ')
-        return /^following$/i.test(text) || /^following$/i.test(aria)
-      })
-      if (!target) return null
-
-      const row = target.closest('[data-testid="cellInnerDiv"], [data-testid="UserCell"], article, [role="row"]')
-      const link = row?.querySelector('a[href^="/"][href*="/"]') as HTMLAnchorElement | null
-      const href = link?.getAttribute('href') ?? ''
-      const handle = href.split('?')[0].split('/').filter(Boolean)[0] ?? null
-      const displayName = (row?.querySelector('div[dir="auto"]') as HTMLElement | null)?.innerText?.trim() ?? ''
-      target.click()
-      return { handle, displayName, profileUrl: href ? `https://x.com${href}` : null }
-    }) as { handle: string | null; displayName: string; profileUrl: string | null } | null
-
-    if (!clicked?.handle) {
+    const row = await findFollowingRow(page)
+    if (!row) {
       await page.evaluate(() => window.scrollBy(0, 500))
       emptyScrolls++
       if (emptyScrolls > 9) { log('No more followed accounts.'); break }
@@ -579,56 +726,55 @@ async function unfollowAccounts(
     }
 
     emptyScrolls = 0
+    await row.btn.click()
 
     let unfollowed = false
-    for (let retry = 0; retry < 4; retry++) {
-      try {
-        await sleep(750)
-
-        const confirmed = await page.evaluate(() => {
-          const confirm = document.querySelector('[data-testid="confirmationSheetConfirm"]') as HTMLElement | null
-          if (confirm) { confirm.click(); return true }
-
-          const buttons = Array.from(document.querySelectorAll('button,[role="button"],[role="menuitem"]')) as HTMLElement[]
-          const target = buttons.find(btn => {
-            const text = (btn.innerText ?? '').trim().replace(/\s+/g, ' ')
-            const aria = (btn.getAttribute('aria-label') ?? '').trim().replace(/\s+/g, ' ')
-            return /^unfollow(\s+@.+)?$/i.test(text) || /^unfollow(\s+@.+)?$/i.test(aria) || /unfollow/i.test(text) || /unfollow/i.test(aria)
-          })
-          if (!target) return false
-          target.click()
-          return true
-        }) as boolean
-
-        if (!confirmed) {
-          await page.keyboard.press('Escape')
-          break
-        }
-
+    try {
+      await page.waitForSelector('[role="dialog"]', { timeout: 2500 })
+      const confirmed = await page.evaluate(() => {
+        const dlg = document.querySelector('[role="dialog"]')
+        if (!dlg) return false
+        const btn = (Array.from(dlg.querySelectorAll('button')) as HTMLElement[])
+          .find(b => /^unfollow$/i.test((b.innerText ?? '').trim()))
+        btn?.click()
+        return !!btn
+      })
+      if (confirmed) {
         await sleep(1200)
-        unfollowed = true
-        break
-      } catch {
+        unfollowed = await page.evaluate((h) => !document.querySelector(`button[aria-label="Unfollow @${h}"]`), row.handle)
+      } else {
         await page.keyboard.press('Escape')
-        await sleep(800)
       }
+    } catch {
+      await page.keyboard.press('Escape')
+      await sleep(800)
     }
 
     if (!unfollowed) {
-      log(`⚠️  Unfollow failed for @${clicked.handle} — retrying…`)
+      const notice = await readRateLimitNotice(page)
+      if (notice) { log(`⏳ X throttled the unfollow: "${notice}"`); noteLimited(guard); failStreak = 0 }
+      else {
+        failStreak++
+        log(`⚠️  Unfollow failed for @${row.handle} — backing off…`)
+        if (failStreak >= 2) { noteLimited(guard); failStreak = 0 }
+        else await sleep(2000 + Math.floor(Math.random() * 2000))
+      }
       continue
     }
+    failStreak = 0
+    noteSuccess(guard)
 
     count++
     entries.push({
       index: count,
-      handle: clicked.handle,
-      displayName: clicked.displayName || undefined,
-      profileUrl: clicked.profileUrl || undefined,
+      handle: row.handle,
+      displayName: row.displayName || undefined,
+      profileUrl: row.profileUrl || undefined,
       unfollowedAt: new Date().toISOString(),
     })
-    log(`➖ [${count}] @${clicked.handle}`)
+    log(`➖ [${count}] @${row.handle}`)
     saveLog(logFile, entries)
+    await pace()
   }
 
   log('✅ following: done.')
@@ -643,8 +789,8 @@ export async function runXCleaner(opts: XCleanerOptions, log: LogFn): Promise<Ru
 
   const startTime = Date.now()
   const browser   = await launchBrowser(chromePath)
-  const state     = { rateLimited: false }
-  const page      = await setupPage(browser, state)
+  const guard     = newGuard()
+  const page      = await setupPage(browser, guard)
 
   let totalDeleted = 0
   let totalUnliked = 0
@@ -676,13 +822,13 @@ export async function runXCleaner(opts: XCleanerOptions, log: LogFn): Promise<Ru
     const handle = profileUrl.split('/').pop()!.toLowerCase()
     const out    = (name: string) => join(outputDir, name)
 
-    if (operations.includes('posts'))      totalDeleted += await deletePosts(page, profileUrl, 'posts',      out('deleted-posts.json'),      state, handle, deleteLimit, appendMode, filters, log)
-    if (operations.includes('reposts'))    totalDeleted += await deletePosts(page, profileUrl, 'reposts',    out('deleted-reposts.json'),    state, handle, deleteLimit, appendMode, filters, log)
-    if (operations.includes('replies'))    totalDeleted += await deletePosts(page, profileUrl, 'replies',    out('deleted-replies.json'),    state, handle, deleteLimit, appendMode, filters, log)
-    if (operations.includes('unlike'))     totalUnliked += await unlikePosts(page, profileUrl,               out('unliked-posts.json'),      state, deleteLimit, appendMode, log)
-    if (operations.includes('unfollow'))   totalUnfollowed += await unfollowAccounts(page, profileUrl,       out('unfollowed-accounts.json'), state, deleteLimit, appendMode, log)
-    if (operations.includes('media'))      totalDeleted += await deletePosts(page, profileUrl, 'media',      out('deleted-media.json'),      state, handle, deleteLimit, appendMode, filters, log)
-    if (operations.includes('highlights')) totalDeleted += await deletePosts(page, profileUrl, 'highlights', out('deleted-highlights.json'), state, handle, deleteLimit, appendMode, filters, log)
+    if (operations.includes('posts'))      totalDeleted += await deletePosts(page, profileUrl, 'posts',      out('deleted-posts.json'),      guard, handle, deleteLimit, appendMode, filters, log)
+    if (operations.includes('reposts'))    totalDeleted += await deletePosts(page, profileUrl, 'reposts',    out('deleted-reposts.json'),    guard, handle, deleteLimit, appendMode, filters, log)
+    if (operations.includes('replies'))    totalDeleted += await deletePosts(page, profileUrl, 'replies',    out('deleted-replies.json'),    guard, handle, deleteLimit, appendMode, filters, log)
+    if (operations.includes('unlike'))     totalUnliked += await unlikePosts(page, profileUrl,               out('unliked-posts.json'),      guard, deleteLimit, appendMode, log)
+    if (operations.includes('unfollow'))   totalUnfollowed += await unfollowAccounts(page, profileUrl,       out('unfollowed-accounts.json'), guard, deleteLimit, appendMode, log)
+    if (operations.includes('media'))      totalDeleted += await deletePosts(page, profileUrl, 'media',      out('deleted-media.json'),      guard, handle, deleteLimit, appendMode, filters, log)
+    if (operations.includes('highlights')) totalDeleted += await deletePosts(page, profileUrl, 'highlights', out('deleted-highlights.json'), guard, handle, deleteLimit, appendMode, filters, log)
 
     log('\n✅ All operations complete.')
     return { success: true, totalDeleted, totalUnliked, totalUnfollowed, operations, outputDir, durationMs: Date.now() - startTime }
